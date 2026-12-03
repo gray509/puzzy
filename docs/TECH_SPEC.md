@@ -1,56 +1,70 @@
 # Puzzy — Technical Specification
 
-**Version:** 1.0 (draft)
-**Status:** Approved architecture, pre-implementation
-**Date:** 2026-09-01
+**Version:** 2.0
+**Date:** 2026-09-21
+**Supersedes:** v1.0 (2026-09-01) — v1 treated "single node, no horizontal scaling" as a permanent non-goal. v2 keeps that simplicity for the first two phases but makes multi-node scale-out a first-class, deliberate later phase: load balancer, replicated app containers, a real database server, autoscaling on K3s, and a traffic-simulation lab.
 
 ---
 
 ## 1. Overview
 
-Puzzy is a self-hosted, lightweight web platform for casual games and puzzles —
-think wordle, solitaire, word search, chess, and checkers. It ships as a single
-Docker container, runs on any cheap VPS (or home server), and supports both
-solo play and (in phase 2) turn-based multiplayer between registered users.
+Puzzy is a self-hosted web platform for small games and puzzles — wordle, word
+search, sudoku, chess, checkers. It is built in two arcs:
+
+1. **The product arc (phases 1–2):** a working platform — one Go binary, one
+   SQLite file, a Preact SPA, five playable games, accounts, stats, and
+   leaderboards. Deployable anywhere with `docker run`.
+2. **The learning arc (phases 3–4):** a self-built lab for distributed-systems
+   concepts — replicate the app behind a load balancer, watch shared state
+   break, migrate the database, then run autoscaling experiments against real
+   and simulated traffic, guided by metrics.
+
+The order matters: you cannot meaningfully load-balance or autoscale an
+application that doesn't exist, and every scaling decision gets validated
+against observed behavior rather than guesswork.
 
 ### 1.1 Goals
 
-- **Single-artifact deployment.** One static Go binary serving the SPA, API,
-  and (later) WebSockets. One SQLite file for state. One Docker image ~20 MB.
-- **Small resource footprint.** Target: < 64 MB RAM at idle, < 128 MB under
-  50 concurrent players. Runs comfortably on a 1-vCPU / 1 GB VPS.
-- **Pluggable games.** Adding a game is a well-defined module: a frontend
-  bundle plus a small Go package implementing a common interface. No core
-  changes required.
-- **Solo-first.** Every game is playable alone on day one. Multiplayer is an
-  additive layer (phase 2), not a foundational constraint.
+- **Working platform first.** All five games playable, solo and (for board
+  games) turn-based multiplayer, before any infrastructure work.
+- **Pluggable games.** A game is a module (frontend bundle + small Go
+  package behind a registry). Adding one touches no core code.
 - **Server-verified fairness.** Daily challenge secrets live server-side;
-  solo scores are validated server-side before entering leaderboards.
+  scored outcomes are validated server-side.
+- **Scale-out by evolution, not by pre-building.** The phase-1 monolith is
+  designed with four cheap "seams" (§3) so phase 3 is a driver swap and a
+  compose file — not a rewrite.
+- **The lab is a first-class deliverable.** Load profiles, a bot farm,
+  Grafana dashboards, an experiment runbook — these are features of the
+  project, not extras.
 
 ### 1.2 Non-goals
 
 - Real-time action games (twitch gameplay, physics). Turn-based only.
-- Native mobile apps. The frontend is a responsive web app / installable PWA.
-- Email flows, OAuth, password recovery email. Username + password only
-  (an operator-run CLI can reset a password).
-- Microservices, message queues, Redis, Postgres. One process, one database.
-- Horizontal scaling beyond a single node. SQLite + one binary is the ceiling
-  by design (thousands of daily users are fine).
+- Native mobile apps. Responsive web / installable PWA.
+- Email flows, OAuth, password recovery email. Username + password.
+- Microservices, message queues, Kafka/NATS. One Go binary throughout.
+- Redis — unless a concrete cross-node requirement beats sticky sessions
+  (§10.4). We start without it on purpose.
+- A production HA system. The lab may run a single Postgres and a
+  single-node k3s; the point is understanding, not five-nines uptime.
 
 ### 1.3 Target games
 
-| Game | Mode | Phase | Notes |
+| Game | Mode | Milestone | Notes |
 |---|---|---|---|
-| Wordle (daily) | Solo | 1 | Server-held word of the day |
-| Solitaire (Klondike) | Solo | 1 | Seeded deals, replay-validated |
-| Word search | Solo | 1 | Seeded grids from a word bank |
-| Chess | Multiplayer (turn-based) | 2 | Server-authoritative, invites |
-| Checkers | Multiplayer (turn-based) | 2 | Same MP infrastructure |
-| Sudoku, 2048, Minesweeper | Solo | 3 | Stretch, same engine |
+| Wordle (daily) | Solo | 1a | Server-held word of the day, streaks |
+| Word search | Solo | 1b | Seeded grids from a word bank, replay-validated |
+| Sudoku | Solo | 1b | Seeded puzzles, solution-validated |
+| Chess | Multiplayer (turn-based) | 1c | Server-authoritative over WebSocket |
+| Checkers | Multiplayer (turn-based) | 1c | Same MP infrastructure |
+| Solitaire, 2048, minesweeper | Solo | future | Same engine pattern |
 
 ---
 
 ## 2. Architecture
+
+### 2.1 Phase 1 — the monolith we actually build
 
 ```
                     ┌──────────────────────────────────────────────┐
@@ -58,24 +72,20 @@ solo play and (in phase 2) turn-based multiplayer between registered users.
                     │  Preact SPA (game UIs, stats, auth screens)  │
                     │  Local game logic for solo play              │
                     └───────────┬──────────────────────┬───────────┘
-                                │ HTTPS (static + REST) │ WSS (phase 2)
-                    ┌───────────▼──────────────────────▼───────────┐
-                    │  Caddy (optional) — TLS, same-origin proxy   │
-                    └───────────┬──────────────────────┬───────────┘
-                                │                      │
+                                │ HTTP (static + REST)  │ WS (chess/checkers)
 ┌───────────────────────────────▼──────────────────────▼───────────┐
 │                     puzzy (Go static binary)                     │
 │  ┌────────────┐  ┌──────────────┐  ┌───────────────────────────┐ │
-│  │ /          │  │ /api/*       │  │ /ws (phase 2)             │ │
-│  │ embedded   │  │ chi router   │  │ hub: rooms, turn relay,   │ │
-│  │ web/dist   │  │ auth, games, │  │ server-authoritative move │ │
-│  │ (go:embed) │  │ stats, daily │  │ validation                │ │
+│  │ /          │  │ /api/*       │  │ /ws                       │ │
+│  │ embedded   │  │ chi router   │  │ hub: lobby, matches,      │ │
+│  │ SPA        │  │ auth, games, │  │ server-authoritative move │ │
+│  │ (go:embed) │  │ stats, daily │  │ validation, persistence  │ │
 │  └────────────┘  └──────┬───────┘  └─────────────┬─────────────┘ │
-│                         │                        │               │
 │  ┌──────────────────────▼────────────────────────▼─────────────┐ │
 │  │ store: SQLite (WAL) — users, sessions, results, matches     │ │
 │  │ games: registry — per-game packages (rules, seeds, validate)│ │
 │  └─────────────────────────────────────────────────────────────┘ │
+│  /metrics (Prometheus) · /api/health · pprof (localhost, opt-in) │
 └──────────────────────────────┬───────────────────────────────────┘
                                │ single volume
                      ┌─────────▼─────────┐
@@ -84,96 +94,160 @@ solo play and (in phase 2) turn-based multiplayer between registered users.
                      └───────────────────┘
 ```
 
-Key property: **the browser is the rendering engine; the server is the source
-of truth.** For solo games, the client runs game logic locally for snappy UX,
-but every scored outcome is re-derived or bounds-checked by the server before
-it is persisted.
+Key property: **the browser renders, the server is the source of truth.**
+Solo games run logic locally for snappy UX, but every scored outcome is
+re-derived or bounds-checked by the server. Multiplayer games never trust
+client state — clients send intents (`e2e4`), the hub computes and
+broadcasts authoritative state, and that state is persisted after every
+move.
 
-### 2.1 Repository layout
+### 2.2 Phase 3 — what the monolith becomes
+
+```
+                          ┌─────────┐
+                          │ Traefik │  LB: HTTP round-robin;
+                          │  (LB)   │  /ws sticky (cookie)
+                          └────┬────┘
+        ┌──────────────────────┼──────────────────────┐
+        │                      │                      │
+   ┌────▼────┐            ┌────▼────┐            ┌────▼────┐
+   │ puzzy 1 │            │ puzzy 2 │            │ puzzy N │   stateless
+   │  app    │            │  app    │            │  app    │   (seams §3)
+   └────┬────┘            └────┬────┘            └────┬────┘
+        └──────────────────────┼──────────────────────┘
+                        ┌──────▼──────┐   ┌──────────────┐
+                        │  PostgreSQL │   │ Prometheus + │
+                        │ (the writer │   │   Grafana    │
+                        │  of record) │   │  (scrape all)│
+                        └─────────────┘   └──────────────┘
+```
+
+No component on the left changes its code. The apps become stateless because
+the §3 seams already put every piece of shared state in the database and every
+observation point on `/metrics`.
+
+### 2.3 Repository layout
 
 ```
 puzzy/
-├── cmd/puzzy/main.go          # wiring: config, store, router, hub, serve
+├── cmd/
+│   ├── puzzy/main.go          # platform: config, store, router, hub, serve
+│   └── botfarm/main.go        # load-lab bot client (phase 3) — same module
 ├── internal/
 │   ├── config/                # env parsing, defaults
 │   ├── api/                   # chi routes, handlers, middleware
 │   ├── auth/                  # argon2id hashing, session issue/verify
-│   ├── store/                 # SQLite access layer, migrations
-│   ├── games/                 # registry + shared Game interface
+│   ├── store/                 # ALL SQL lives here (the seam)
+│   │   └── migrations/        # 001_init.sql, … (dialect: sqlite now, +pg later)
+│   ├── games/                 # registry + shared game interfaces
 │   │   ├── registry.go
 │   │   ├── wordle/            # word bank, daily pick, guess evaluation
-│   │   ├── solitaire/         # seeded deal, move-legality, replay check
-│   │   └── wordsearch/        # seeded grid generation, validation
-│   ├── hub/                   # phase 2: WebSocket rooms, match lifecycle
-│   └── httpx/                 # writeJSON, errors, middleware helpers
+│   │   ├── wordsearch/        # seeded grid generation, validation
+│   │   ├── sudoku/            # seeded puzzle generation, solution check
+│   │   ├── chess/             # pure rules engine (used by hub + tests)
+│   │   └── checkers/
+│   ├── hub/                   # WS lobby, match lifecycle, per-move persistence
+│   └── httpx/                 # writeJSON, error envelope, embedded SPA, metrics
 ├── web/                       # Preact + Vite + TypeScript
 │   ├── src/
 │   │   ├── lib/               # api client, seeded PRNG, shared UI
 │   │   ├── screens/           # home, profile, leaderboards, login
-│   │   └── games/
-│   │       ├── wordle/
-│   │       ├── solitaire/
-│   │       └── wordsearch/
-│   └── dist/                  # build output; synced into
-│                              # internal/httpx/dist by Makefile/Dockerfile
-│                              # (go:embed cannot traverse parent dirs), then
-│                              # embedded by the httpx package
+│   │   └── games/             # wordle/, wordsearch/, sudoku/, chess/, checkers/
+│   └── dist/                  # build output; synced into internal/httpx/dist
+│                              # by Makefile/Dockerfile (go:embed cannot
+│                              # traverse parent dirs), then embedded by httpx
+├── deploy/
+│   ├── compose/               # phase 2: app+prometheus+grafana; phase 3: +LB,+pg
+│   └── k3s/                   # phase 4: manifests, HPA, prometheus-adapter rules
+├── tools/load/                # k6 scenarios: browse.js, play.js, match.js
 ├── docs/TECH_SPEC.md
-├── Dockerfile
-├── docker-compose.yml         # app + optional Caddy
-└── Makefile                   # dev, build, test, lint shortcuts
+├── Dockerfile                 # multi-stage; targets: app, botfarm
+├── Makefile                   # dev, build, test, lint, load, seed-lab
+└── .github/workflows/ci.yml
 ```
 
 ---
 
-## 3. Tech stack & rationale
+## 3. Scale-out seams (the contract that makes phase 3 cheap)
 
-| Layer | Choice | Rationale / notes |
-|---|---|---|
-| Language | Go 1.23+ | Static binary, great concurrency story for the WS hub, small image |
-| Router | `go-chi/chi/v5` | Idiomatic, stdlib-compatible, zero reflection magic |
-| WebSockets | `coder/websocket` | Maintained, minimal, context-aware (phase 2) |
-| Database | SQLite via `modernc.org/sqlite` | **Pure Go, no CGO** → trivially static binaries and cross-compilation. WAL mode for concurrent readers |
-| Migrations | embedded SQL files, applied on boot | No external tooling; versioned in `internal/store/migrations/` |
-| Password hashing | `golang.org/x/crypto/argon2` (argon2id) | Current best practice; parameters stored per-hash |
-| Sessions | opaque 256-bit tokens, SHA-256 at rest, httpOnly cookie | No JWT complexity; revocable server-side |
-| Frontend framework | Preact 10 + `preact-router` | ~4 KB runtime; component model without React weight |
-| Build tooling | Vite 5 + TypeScript | Fast dev server (`make dev` proxies /api), tiny prod bundles |
-| Frontend state | `@preact/signals` | Fine-grained updates; no state library bloat |
-| Game rendering | DOM + CSS for boards/cards; SVG for chess/checkers pieces | No canvas engine needed for turn-based games |
-| Tests | Go `testing`, `httptest`; Vitest; Playwright (e2e, phase 1+) | Table-driven tests for game rules |
-| Lint | `staticcheck`, `gofmt`; `eslint` + `prettier` for web | CI gates |
-| Container base | `gcr.io/distroless/static-debian12:nonroot` | ~2 MB base; includes CA certs and tzdata; no shell |
+These four choices cost almost nothing in phase 1 and are precisely what a
+multi-replica deployment needs. Every one of them is a rule to keep, not a
+one-time setup:
 
-Rejected alternatives (documented for posterity):
+| # | Seam | Rule | Cost now | What it buys at phase 3 |
+|---|---|---|---|---|
+| 1 | **DB-backed sessions** | Session tokens live in the `sessions` table; never in a process map | ~0 | Any replica can authenticate any request; no sticky requirement for HTTP |
+| 2 | **All SQL in `internal/store`** | Handlers and the hub call store methods; no SQL elsewhere, no repository-interface layer (that would be ceremony) | ~0 | Postgres becomes a driver swap inside one package |
+| 3 | **Metrics from day one** | `/metrics` on every binary from the first commit; every route, WS message, and DB query is instrumented (§8) | ~1 day | The LB, the autoscaler, and you all read the same truth |
+| 4 | **Per-move match persistence** | The hub writes the authoritative match state to `matches.state_json` after **every** accepted move; in-memory hub state is a cache, never the record | small write per move | Node crashes, reconnects, and multi-node routing all recover from the DB |
 
-- **Node/TS backend** — fine choice, but larger images/RAM and a runtime to
-  patch on a self-hosted box.
-- **Postgres** — superior under heavy concurrent writes, but Puzzy's write
-  volume (a result insert per finished game, occasional moves) is far below
-  SQLite's comfort zone. Revisit only if phase-3 matchmaking load demands it.
-- **mattn/go-sqlite3** — CGO requirement breaks easy static builds.
-- **React/Next** — SSR and bundle weight buy nothing for a game SPA on a LAN
-  or small VPS.
+What we deliberately **defer**, with the reason we'll know it's time:
+
+- **Redis** — only if a cross-node requirement appears that sticky sessions
+  can't satisfy (e.g. spectator broadcast across nodes). Turn-based games
+  don't have that requirement.
+- **Message queue / job framework** — the platform's background work (daily
+  word generation, stats rollups) fits in a goroutine with a `time.Ticker`.
+  The bot farm (§11.2) is the worker pattern in this project, and it exists
+  for a real reason: generating load.
+- **Kubernetes (full)** — k3s gives us HPA and the standard objects at a
+  weight a VPS can carry.
 
 ---
 
-## 4. Game engine design
+## 4. Tech stack & rationale
 
-### 4.1 Principles
+| Layer | Choice | Rationale / notes |
+|---|---|---|
+| Language | Go 1.25+ | Static binary, first-class concurrency for the WS hub, small images, and the load-tooling ecosystem (k6, vegeta, Prometheus) is Go-native |
+| Router | `go-chi/chi/v5` | Idiomatic, stdlib-compatible, no reflection magic |
+| WebSockets | `coder/websocket` | Maintained, minimal, context-aware |
+| Database (phases 1–2) | SQLite via `modernc.org/sqlite` | **Pure Go, no CGO** → static builds and cross-compilation stay trivial. WAL mode for concurrent readers |
+| Database (phase 3+) | PostgreSQL 16 via `jackc/pgx` (stdlib mode) | The writer of record once replicas exist; pgx stdlib keeps `store` on `database/sql` |
+| Migrations | Embedded numbered SQL files, applied on boot | No external tooling; `migrations/sqlite/` now, `migrations/postgres/` added at phase 3 |
+| Password hashing | `golang.org/x/crypto/argon2` (argon2id) | Current best practice; parameters stored per-hash. Note: intentionally CPU/memory-heavy — see experiment 6 (§11.3) |
+| Sessions | Opaque 256-bit tokens, SHA-256 at rest, httpOnly cookie | Revocable server-side; works on every replica (seam 1) |
+| Metrics | `prometheus/client_golang` | Standard exposition format; k3s/Prometheus ecosystem reads it natively |
+| Frontend | Preact 10 + `preact-router` + `@preact/signals` | ~4 KB runtime; games need client interactivity (boards, keyboards, drag targets), which is where server-rendered approaches get awkward |
+| Game rendering | DOM + CSS for grids/cards; SVG pieces for chess/checkers | No canvas engine needed for turn-based games |
+| Tests | Go `testing`/`httptest`; Vitest; Playwright (e2e); k6 + bot farm (load) | See §12 |
+| Lint | `staticcheck`, `gofmt`; `eslint`/`prettier` | CI gates |
+| Load tools | k6 (scripted HTTP+WS scenarios), vegeta (quick saturation), bot farm (realistic play) | §11 |
+| Container base | `gcr.io/distroless/static-debian12:nonroot` | ~2 MB base; CA certs + tzdata; no shell |
+| LB (phase 3 compose) | Traefik v3 | Dynamic backend discovery via labels — `docker compose up --scale app=3` just works; sticky cookie per router; built-in metrics. nginx needs upstream regeneration when replicas change; HAProxy is fine but less label-driven |
+| Orchestrator (phase 4) | k3s + HPA (`autoscaling/v2`) | Industry-standard objects at single-binary weight; ships metrics-server, Traefik ingress, local-path storage |
 
-1. **A game is a module, not a fork.** `internal/games/<slug>` (server rules,
-   seeds, validation) + `web/src/games/<slug>` (UI + local logic). The registry
+Rejected / deferred alternatives:
+
+- **Postgres from day one** — nothing in phases 1–2 needs it; carrying a
+  second service before replicas exist adds ops to the phase where the goal
+  is shipping games. The migration (experiment 3) is worth more as an
+  exercise than as a day-one decision.
+- **Node/Elixir backend** — both viable; Go wins on single-binary deployment
+  and the load-tooling story for this particular lab.
+- **`mattn/go-sqlite3`** — CGO breaks easy static builds.
+- **React/Next** — SSR and bundle weight buy nothing for a game SPA.
+- **Redis pub/sub backplane** — the correct answer to cross-node WS *if*
+  stickiness is insufficient; we choose stickiness first and keep the
+  per-move persistence that makes a later backplane possible.
+
+---
+
+## 5. Game engine design
+
+### 5.1 Principles
+
+1. **A game is a module, not a fork.** `internal/games/<slug>` (rules, seeds,
+   validation) + `web/src/games/<slug>` (UI + local logic). The registry
    discovers games via an init-time `Register()` call.
 2. **The server owns secrets and seeds.** Clients receive a seed or challenge
    descriptor, never the answer.
-3. **Validation happens server-side, always.** Two mechanisms (below): secret
-   comparison and deterministic replay.
-4. **Multiplayer is authoritative.** Phase 2 games never trust client state;
-   clients send intents ("move e2e4"), the server computes the new state and
-   broadcasts it.
+3. **Validation happens server-side, always** — via secret comparison or
+   deterministic replay (below).
+4. **Multiplayer is authoritative.** Clients send intents; the hub computes
+   state, persists it (seam 4), and broadcasts it.
 
-### 4.2 Server-side interface
+### 5.2 Server-side interfaces
 
 ```go
 // internal/games/registry.go
@@ -186,110 +260,108 @@ const (
 )
 
 type Meta struct {
-    Slug        string `json:"slug"`        // "wordle"
+    Slug        string `json:"slug"`
     Title       string `json:"title"`
     Description string `json:"description"`
     Mode        Mode   `json:"mode"`
-    Daily       bool   `json:"daily"`       // supports daily challenge
+    Daily       bool   `json:"daily"`
 }
 
-// SoloGame is implemented by every solo game package.
+// SoloGame is implemented by wordle, wordsearch, sudoku.
 type SoloGame interface {
     Meta() Meta
 
-    // DailyChallenge returns the descriptor for the UTC (or configured) day:
-    // e.g. a numeric seed for solitaire, or an opaque challenge id for wordle.
-    // The descriptor must not leak the answer.
+    // DailyChallenge returns the descriptor for the configured day:
+    // an opaque id ("wordle:2026-09-21") and/or a numeric seed
+    // (wordsearch/sudoku). Must not leak the answer.
     DailyChallenge(day time.Time) (Challenge, error)
 
-    // ValidateResult checks a submitted result against the challenge.
-    // Returns the canonical, persisted result (score, won, duration) or an
-    // error explaining rejection. Never trusts client-supplied score.
+    // ValidateResult checks a submission against the challenge and
+    // returns the canonical persisted result. Never trusts a
+    // client-supplied score.
     ValidateResult(ch Challenge, sub Submission) (Result, error)
 }
 
 type Challenge struct {
-    ID    string    `json:"id"`    // "wordle:2026-09-01"
-    Seed  uint64    `json:"seed"` // 0 when not seed-based
+    ID      string    `json:"id"`  // "wordle:2026-09-21", "sudoku:seed:17"
+    Seed    uint64    `json:"seed"`
     Expires time.Time `json:"expires"`
 }
 
 type Submission struct {
-    ChallengeID string        `json:"challengeId"`
-    Moves       []json.RawMessage `json:"moves"` // full move log for replay
-    DurationMS  int64         `json:"durationMs"`
+    ChallengeID string          `json:"challengeId"`
+    Moves       []json.RawMessage `json:"moves"` // move log for replay games
+    DurationMS  int64           `json:"durationMs"`
 }
 
 type Result struct {
-    Won       bool   `json:"won"`
-    Score     int64  `json:"score"`
-    Detail    json.RawMessage `json:"detail,omitempty"` // e.g. guess pattern list
+    Won    bool            `json:"won"`
+    Score  int64           `json:"score"`
+    Detail json.RawMessage `json:"detail,omitempty"`
 }
 ```
 
-Multiplayer games (phase 2) implement a separate interface consumed by the hub:
+Multiplayer games implement a separate interface consumed by the hub:
 
 ```go
-// internal/hub (phase 2)
+// internal/hub
 
 type MultiplayerGame interface {
     Meta() Meta
-    NewMatch(players []store.User) (InitialState, error)
-    // ApplyMove validates a move against current state, returns next state
-    // plus per-player visibility (e.g. whose turn it is).
-    ApplyMove(state State, playerID int64, move json.RawMessage) (State, error)
-    // LegalMoves is optional; used to hint the UI and double-check clients.
+    NewMatch(players []store.User) (State, error)
+    // ApplyMove validates intent against current state, returns next state.
+    ApplyMove(state State, seat int, move json.RawMessage) (State, error)
 }
 ```
 
-Chess/checkers rules live in `internal/games/chess` / `checkers` as pure
-functions over a state struct — reusable by the hub, by tests, and (via a
-generated TS mirror) optionally by the frontend for move highlighting. The
-TS mirror is **advisory only**; the server's Go implementation is the referee.
+Chess/checkers rules are pure functions over a state struct — reusable by the
+hub and by tests. The frontend may embed a TypeScript mirror for move
+highlighting; the mirror is advisory only, the Go engine is the referee.
 
-### 4.3 Anti-cheat: two validation mechanisms
+### 5.3 Anti-cheat: two validation mechanisms
 
-**Secret comparison (wordle).** The word of the day never leaves the server.
-The client sends each guess to `POST /api/games/wordle/guess`; the server
-returns the green/yellow/gray pattern and increments a per-user guess counter.
-The final result is derived entirely server-side, so there is nothing to
-falsify client-side. Free-play wordle (random words) uses the replay method.
+**Secret comparison (daily wordle).** The word of the day never leaves the
+server. Each guess goes to `POST /api/games/wordle/guess`; the server returns
+the green/yellow/gray pattern and tracks the guess count. The final result is
+derived entirely server-side — there is nothing to falsify client-side.
 
-**Deterministic replay (solitaire, word search, and free-play variants).**
-The server generates the challenge from a seed it issued. On result
-submission, the client sends its **complete move log**; the server
-re-simulates the game from the same seed and rejects any log that contains an
-illegal move, an impossible win, or a duration below a human-plausibility
-floor (per-game, e.g. solitaire < 10 s ⇒ reject and flag). Replays are
-idempotent-keyed by `(user_id, challenge_id)` to prevent double-submission.
+**Deterministic replay (word search, sudoku, practice variants).** The server
+generates the puzzle from a seed it issued. On submission the client sends its
+complete move log; the server re-derives the puzzle from the same seed in Go
+and rejects any log containing an illegal move, an impossible win, or a
+duration below a human-plausibility floor per game. The client's local RNG
+(`web/src/lib/rng.ts`, mulberry32) exists only to render the same puzzle the
+server will verify.
 
-> The client's local RNG is irrelevant to validation: the server re-derives
-> the puzzle from the seed in Go. The browser's seeded PRNG (`web/src/lib/rng.ts`,
-> mulberry32) exists only so the UI can render the same deal the server will
-> later verify.
+**Daily wordle resume.** In-progress guess state is persisted as JSON in
+`game_results.detail` (status `in_progress` → `won`/`lost`), keyed by
+`(user, game, challenge)`. A restart or page reload resumes the attempt —
+and because the state is in the DB (not the process), it survives replica
+failover too.
 
-### 4.4 Adding a new solo game (checklist)
+### 5.4 Adding a new solo game (checklist)
 
-1. `internal/games/<slug>/` — implement `SoloGame`; add word banks / generators;
+1. `internal/games/<slug>/` — implement `SoloGame`; generators/banks;
    table-driven tests for rules and replay validation.
-2. `web/src/games/<slug>/` — UI component, local logic using the shared seeded
-   PRNG, move-log recorder (every user action appended, that log is the
+2. `web/src/games/<slug>/` — UI, local logic using the shared seeded PRNG,
+   move-log recorder (every user action appended — the log *is* the
    submission payload).
-3. `internal/games/<slug>/register.go` — call `registry.Register(...)` in `init()`.
-4. If the game has a word bank, add it to `internal/games/<slug>/bank.txt`
-   (embedded via `go:embed`) or a `word_bank` table load script.
-5. Add a `Meta` entry (title, description, icon) — the home screen and
-   `GET /api/games` render from the registry. No other core edits.
+3. `register.go` in the package calls `registry.Register(...)` in `init()`.
+4. Word lists / puzzle banks embedded via `go:embed` where static.
+5. Add `Meta` — the home screen and `GET /api/games` render from the
+   registry. No other core edits.
 
 ---
 
-## 5. Data model
+## 6. Data model
 
-SQLite, WAL mode, `foreign_keys=ON`. All timestamps UTC (stored as RFC 3339
-text or unix integer; the spec uses `TEXT` ISO-8601 for readability).
+SQLite (phases 1–2), WAL mode, `foreign_keys=ON`. Timestamps UTC as ISO-8601
+`TEXT`. Phase 3 re-expresses this schema in the Postgres dialect
+(`INTEGER PRIMARY KEY` → `BIGSERIAL`, `strftime` → `now()`, etc.) in
+`migrations/postgres/`; the tables and their semantics are identical.
 
 ```sql
--- internal/store/migrations/001_init.sql
+-- migrations/sqlite/001_init.sql
 
 CREATE TABLE users (
     id            INTEGER PRIMARY KEY,
@@ -311,11 +383,11 @@ CREATE TABLE game_results (
     id           INTEGER PRIMARY KEY,
     user_id      INTEGER NOT NULL REFERENCES users(id),
     game_slug    TEXT    NOT NULL,
-    challenge_id TEXT    NOT NULL,             -- "wordle:2026-09-01", "solitaire:seed:17"
+    challenge_id TEXT    NOT NULL,             -- "wordle:2026-09-21"
     won          INTEGER NOT NULL,
-    score        INTEGER NOT NULL,
+    score        INTEGER NOT NULL,             -- wordle: guesses used; lower = better
     duration_ms  INTEGER NOT NULL,
-    detail       TEXT,                         -- JSON (patterns, move count, …)
+    detail       TEXT,                         -- JSON: patterns, in-progress state, …
     created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     UNIQUE (user_id, game_slug, challenge_id)  -- idempotent submissions
 );
@@ -329,13 +401,13 @@ CREATE TABLE word_bank (
 );
 CREATE INDEX idx_bank_length ON word_bank(length, difficulty);
 
--- phase 2 ---------------------------------------------------------------
+-- multiplayer (milestone 1c; tables ship in 001 so phase 3 needs no reshape) --
 
 CREATE TABLE matches (
     id         INTEGER PRIMARY KEY,
     game_slug  TEXT    NOT NULL,
     status     TEXT    NOT NULL DEFAULT 'open',  -- open|active|finished|aborted
-    state_json TEXT,                             -- latest authoritative state
+    state_json TEXT,                             -- authoritative, per-move snapshot
     winner_id  INTEGER REFERENCES users(id),
     created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
     finished_at TEXT
@@ -345,14 +417,14 @@ CREATE TABLE match_players (
     match_id  INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
     user_id   INTEGER NOT NULL REFERENCES users(id),
     seat      INTEGER NOT NULL,                 -- 0|1
-    rating    INTEGER NOT NULL DEFAULT 1200,    -- phase 3: ELO snapshot
+    rating    INTEGER NOT NULL DEFAULT 1200,    -- phase 4+: ELO snapshot
     PRIMARY KEY (match_id, user_id)
 );
 
 CREATE TABLE moves (
     id        INTEGER PRIMARY KEY,
     match_id  INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
-    seq       INTEGER NOT NULL,                 -- 0,1,2,…
+    seq       INTEGER NOT NULL,
     user_id   INTEGER NOT NULL,
     payload   TEXT    NOT NULL,                 -- JSON move intent
     created_at TEXT   NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
@@ -362,116 +434,140 @@ CREATE TABLE moves (
 
 Notes:
 
-- `game_results` UNIQUE key gives free idempotency and one-attempt-per-day
-  enforcement for dailies (a retry overwrites via `INSERT OR REPLACE` policy
-  decided per game — wordle dailies are strictly one attempt).
-- Word lists are loaded from embedded `.txt` files into `word_bank` on first
-  boot, then upgraded by later migrations.
-- Rating/ELO columns exist from phase 2 so phase 3 doesn't need a migration
-  of this table's primary key shape.
+- `game_results` UNIQUE key = free idempotency and one-attempt-per-day for
+  dailies.
+- Bots are ordinary users (`bot_<random>` usernames); no schema change.
+- `matches.state_json` after **every** move is seam 4 made concrete.
 
 ---
 
-## 6. API specification
+## 7. API specification
 
-Base: `/api`. All responses `{ "ok": true, ... }` or
-`{ "ok": false, "error": { "code": "...", "msg": "..." } }`.
-Auth via `puzzy_session` httpOnly cookie. CSRF: all mutating endpoints are
-same-origin-enforced (check `Origin`/`Referer` when a session cookie is
-present) plus `X-Puzzy-CSRF` header mirrored from a non-httpOnly token cookie
-for defense in depth.
-
-### 6.1 Auth & profile
-
-| Method | Path | Auth | Body / notes |
-|---|---|---|---|
-| POST | `/api/auth/register` | — | `{username, password}` → sets session; validates username `^[a-zA-Z0-9_]{3,20}$`, password ≥ 8 chars. 429 if registration closed/rate-limited |
-| POST | `/api/auth/login` | — | `{username, password}` → session cookie (30 d sliding) |
-| POST | `/api/auth/logout` | ✓ | clears session server-side |
-| GET | `/api/me` | ✓ | `{id, username, is_admin, created_at}` |
-
-### 6.2 Games & challenges
+Base: `/api`. Responses: `{ "ok": true, ... }` or
+`{ "ok": false, "error": { "code": "...", "msg": "..." } }`. Auth via the
+`puzzy_session` httpOnly cookie. Mutating endpoints check `Origin`/`Referer`
+(CSRF defense) plus a mirrored CSRF token cookie.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| GET | `/api/games` | — | catalog from the registry: `[{slug,title,description,mode,daily}]` |
-| GET | `/api/games/:slug/daily` | — | today's `Challenge` (id, seed, expires). 404 if the game has no daily mode |
-| GET | `/api/games/:slug/challenge` | — | practice mode: fresh random `Challenge` (random seed, not daily-unique) |
-| POST | `/api/games/wordle/guess` | ✓ | `{challengeId, guess}` → `{pattern: [0\|1\|2;5], guessIndex, done, won}`. Rate-limited. Word of the day never returned |
-| POST | `/api/games/:slug/results` | ✓ | `Submission` → validated `Result` + updated stats. Idempotent per (user, challenge) |
+| POST | `/api/auth/register` | — | `{username, password}`; username `^[a-zA-Z0-9_]{3,20}$`, pw ≥ 8; 429 when closed/throttled |
+| POST | `/api/auth/login` | — | sets 30-day sliding session |
+| POST | `/api/auth/logout` | ✓ | revokes server-side |
+| GET | `/api/me` | ✓ | `{id, username, is_admin}` |
+| GET | `/api/games` | — | catalog from the registry |
+| GET | `/api/games/:slug/daily` | — | today's `Challenge`; 404 if no daily mode |
+| GET | `/api/games/:slug/challenge` | — | practice: fresh random-seed `Challenge` |
+| POST | `/api/games/wordle/guess` | ✓ | `{challengeId, guess}` → `{pattern, guessIndex, done, won}`; server tracks guesses in `detail`; rate-limited |
+| POST | `/api/games/:slug/results` | ✓ | `Submission` → validated `Result`; idempotent per (user, challenge) |
+| GET | `/api/stats` | ✓ | all-games summary for profile |
+| GET | `/api/stats/:slug` | ✓ | played, win %, streaks, distribution, last 30 |
+| GET | `/api/leaderboards/:slug?scope=daily\|week\|all` | — | top 50; daily requires `challengeId`; wordle ordering: won desc, score asc |
+| GET | `/api/health` | — | `{ok, uptime, db_ok, version}` — LB health checks + uptime monitors |
+| GET | `/metrics` | — | Prometheus exposition (§8); **not** under `/api` so scrapes never share rate limits |
 
-### 6.3 Stats & social
+### WebSocket protocol (`/ws`, milestone 1c)
 
-| Method | Path | Auth | Notes |
-|---|---|---|---|
-| GET | `/api/stats/:slug` | ✓ | personal: games played, win rate, current streak, best streak, last 30 results |
-| GET | `/api/stats` | ✓ | all games summary for the profile screen |
-| GET | `/api/leaderboards/:slug?scope=daily\|week\|all` | — | top 50; daily scope requires `challengeId` |
-
-### 6.4 WebSocket protocol (phase 2)
-
-Endpoint `GET /ws` (upgrade with session cookie). One connection per user;
 JSON envelopes both ways:
 
 ```jsonc
 // client → server
 { "type": "lobby.subscribe" }
-{ "type": "match.create", "game": "chess", "invite": "alice" }   // or open challenge
-{ "type": "match.join", "matchId": 42 }
-{ "type": "move", "matchId": 42, "payload": { "from": "e2", "to": "e4" } }
-{ "type": "resign", "matchId": 42 }
+{ "type": "match.create", "game": "chess", "invite": "alice" }
+{ "type": "match.join",   "matchId": 42 }
+{ "type": "move",         "matchId": 42, "payload": { "from": "e2", "to": "e4" } }
+{ "type": "resign",       "matchId": 42 }
 
 // server → client
-{ "type": "lobby.state", "matches": [ { "id": 42, "game": "chess", "players": ["bob", null] } ] }
+{ "type": "lobby.state", "matches": [ /* open matches */ ] }
 { "type": "match.state", "matchId": 42, "state": { /* authoritative, seat-aware */ } }
-{ "type": "match.over", "matchId": 42, "winner": "alice", "reason": "checkmate" }
-{ "type": "ping" }  // client must reply { "type": "pong" } within 30 s
+{ "type": "match.over",  "matchId": 42, "winner": "alice", "reason": "checkmate" }
+{ "type": "error",       "msg": "not your turn" }
+{ "type": "ping" }   // reply { "type": "pong" } within 30 s or the hub drops the connection
 ```
 
-Server behavior: hub goroutine per match; moves serialized by seq; illegal
-moves rejected with `{ "type": "error", ... }` and state unchanged; state
-snapshots are persisted to `matches.state_json` after every accepted move so
-a server restart (or opponent reconnect) resumes cleanly. Turn timers are
-optional per match creation (`{ "clock": 300 }` seconds/move or none).
+Hub behavior: one goroutine per match serializes moves by `seq`; illegal
+moves return `error` with state unchanged; state is persisted after every
+accepted move, so reconnects and crashes resume cleanly. At phase 3 the LB
+pins `/ws` connections to one replica (sticky cookie) — cross-node fan-out
+is explicitly out of scope until a requirement demands a backplane (§3).
 
 ---
 
-## 7. Security
+## 8. Observability
 
-- **Passwords:** argon2id (64 MB, t=1, p=4 — tuned for a small VPS), PHC
-  string stored; constant-time comparison. Username enumeration resisted via
-  uniform "invalid credentials" errors.
-- **Sessions:** 256-bit random tokens; SHA-256 hash at rest; httpOnly,
-  Secure, SameSite=Lax cookie; 30-day expiry, sliding renewal; logout and
-  "logout everywhere" revoke rows.
-- **Transport:** TLS terminated by Caddy (compose) or any reverse proxy; the
-  binary itself listens on plain HTTP on localhost/a private interface.
-  HSTS set at the proxy.
-- **Headers:** `Content-Security-Policy: default-src 'self'`, no inline
-  scripts (Vite emits hashed files), `X-Content-Type-Options: nosniff`,
+**Rule: every binary speaks Prometheus from its first commit** (seam 3).
+Scraped by the lab's Prometheus (phase 2+); even in phase 1, `curl :8080/metrics`
+after a load run tells you where time went.
+
+### 8.1 Metrics catalog
+
+| Metric | Type | Labels | Why it exists |
+|---|---|---|---|
+| `http_requests_total` | counter | `method,route,code` | R (rate) + E (errors) of RED |
+| `http_request_duration_seconds` | histogram | `method,route` | D (duration); p95 per route on the main Grafana board |
+| `ws_connections_active` | gauge | — | connection pressure; later an HPA signal (experiment 7) |
+| `ws_messages_total` | counter | `type,direction` | moves/sec, lobby traffic |
+| `matches_active` | gauge | `game` | live games per node |
+| `game_results_total` | counter | `game,won` | real play throughput |
+| `db_query_duration_seconds` | histogram | `query` | logical query name, never raw SQL; spots N+1s and lock waits |
+| `db_errors_total` | counter | `query,code` | catches `SQLITE_BUSY` in experiment 2, pool exhaustion at phase 3 |
+| `go_*`, `process_*` | — | — | free from the default registry: goroutines, GC, RSS |
+
+Instrumentation lives in `internal/httpx` middleware — route handlers stay
+clean, and instrumentation can't be forgotten when a route is added.
+
+### 8.2 Logging
+
+`slog` JSON to stdout. Requests at `info` (method, route, status, duration,
+request-id); WS frames at `debug` only. Error logs carry the request-id so a
+Grafana spike can be cross-referenced into `docker logs`.
+
+### 8.3 Debug surface
+
+`net/http/pprof` binds `127.0.0.1:6060` when `PUZZY_PPROF=on` — never exposed
+through the LB. Used during load experiments (CPU profile while a profile
+runs; `go tool pprof` against the collected file).
+
+### 8.4 Dashboards (phase 2, Grafana)
+
+- **RED** — request rate, error rate, p95 by route.
+- **Games** — active matches, WS connections, moves/sec, results/sec.
+- **Infra** — goroutines, GC pause, RSS, DB p95, `db_errors_total` by code.
+
+---
+
+## 9. Security
+
+- **Passwords:** argon2id (64 MB, t=1, p=4), PHC string stored, constant-time
+  verify, uniform "invalid credentials" errors (no username enumeration).
+- **Sessions:** 256-bit random tokens, SHA-256 at rest, httpOnly + Secure +
+  SameSite=Lax cookie, 30-day sliding, revocable per-device.
+- **Transport:** TLS at the proxy (Traefik/k3s ingress); the binary serves
+  plain HTTP on a private network. HSTS at the proxy.
+- **Headers:** CSP `default-src 'self'`, no inline scripts, `nosniff`,
   `Referrer-Policy: same-origin`.
-- **Rate limits (in-memory token bucket, per IP + per user):** register 5/h,
-  login 10/15 min, wordle guesses 60/5 min, result submission 20/5 min.
-- **Input validation:** all request bodies JSON-decoded with strict limits
-  (max 32 KB); move logs capped per game (e.g. ≤ 1000 moves).
-- **Anti-abuse of dailies:** results keyed `(user, game, challenge_id)`; the
-  daily `challenge_id` is date-derived server-side so clients can't mint
-  practice challenges that count as dailies.
-- **Container hardening:** runs as UID 65532 (distroless nonroot), read-only
-  root filesystem, only `/data` writable, `no-new-privileges`.
-- **Disclosure posture:** it's a multi-user self-hosted box — spec assumes
-  players are semi-trusted; the anti-cheat above is about fairness and
-  accidental client bugs, not adversarial reverse-engineering of a native app.
-  Server secrets (session signing not needed — opaque tokens; word list)
-  never ship to the client bundle.
+- **Rate limits:** in-memory token bucket per IP+user — register 5/h, login
+  10/15 min, guesses 60/5 min, results 20/5 min. **Known phase-1 limitation,
+  accepted deliberately:** with N replicas each node buckets independently, so
+  effective limits multiply by N. Fine for the lab; if it ever matters, the
+  shared-store version is a contained change behind the same middleware.
+- **Lab overrides:** the lab runs against a **seeded, throwaway instance**
+  with `PUZZY_REGISTRATION=open`, `PUZZY_RATE_LIMIT=off`. Production keeps
+  strict limits. Config difference only — same binary.
+- **Input:** strict JSON limits (32 KB), move logs capped per game.
+- **Container:** distroless nonroot (UID 65532), read-only rootfs, only
+  `/data` writable, `no-new-privileges`.
+- **Posture:** players are semi-trusted (it's a friends-and-family instance);
+  anti-cheat targets fairness and client bugs, not nation-state adversaries.
+  Server secrets never ship in the client bundle.
 
 ---
 
-## 8. Deployment & operations
+## 10. Deployment & operations
 
-### 8.1 Build
+### 10.1 Build
 
-Multi-stage `Dockerfile`:
+One multi-stage `Dockerfile`, two targets:
 
 ```dockerfile
 # 1 — frontend
@@ -480,137 +576,246 @@ WORKDIR /src/web
 COPY web/package*.json ./
 RUN npm ci
 COPY web/ ./
-RUN npm run build          # → /src/web/dist
+RUN npm run build                       # → web/dist
 
-# 2 — binary (pure Go: CGO_ENABLED=0)
-FROM golang:1.23-alpine AS build
+# 2 — binaries (pure Go)
+FROM golang:1.25-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ internal/
-COPY --from=web /src/web/dist internal/httpx/dist   # matched by go:embed
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/puzzy ./cmd/puzzy
+COPY --from=web /src/web/dist internal/httpx/dist   # go:embed target
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
+      -o /out/puzzy  ./cmd/puzzy && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
+      -o /out/botfarm ./cmd/botfarm
 
-# 3 — runtime
-FROM gcr.io/distroless/static-debian12:nonroot
+# 3a — platform runtime (default target)
+FROM gcr.io/distroless/static-debian12:nonroot AS app
 COPY --from=build /out/puzzy /puzzy
 VOLUME /data
 ENV PUZZY_DB_PATH=/data/puzzy.db
 EXPOSE 8080
 USER 65532
 ENTRYPOINT ["/puzzy"]
+
+# 3b — bot farm (built with --target botfarm)
+FROM gcr.io/distroless/static-debian12:nonroot AS botfarm
+COPY --from=build /out/botfarm /botfarm
+USER 65532
+ENTRYPOINT ["/botfarm"]
 ```
 
-### 8.2 Configuration (env)
+### 10.2 Configuration (env)
 
 | Var | Default | Purpose |
 |---|---|---|
-| `PUZZY_ADDR` | `:8080` | listen address |
-| `PUZZY_DB_PATH` | `./puzzy.db` | SQLite file |
-| `PUZZY_REGISTRATION` | `open` | `open` / `closed` (invite-only via admin) |
+| `PUZZY_PORT` | `:8080` | listen address |
+| `PUZZY_DB_PATH` | `./puzzy.db` | SQLite file (phases 1–2) |
+| `PUZZY_DB_DRIVER` | `sqlite` | `sqlite` \| `postgres` (phase 3 seam 2 made concrete) |
+| `PUZZY_DB_DSN` | — | Postgres DSN when driver=postgres |
+| `PUZZY_REGISTRATION` | `open` | `open` / `closed` |
 | `PUZZY_DAILY_TZ` | `UTC` | IANA zone; day boundary for dailies |
-| `PUZZY_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / structured JSON |
-| `PUZZY_RATE_LIMIT` | `on` | disable behind a trusted proxy's own limits |
+| `PUZZY_LOG_LEVEL` | `info` | `debug`/`info`/`warn` |
+| `PUZZY_RATE_LIMIT` | `on` | `off` for the lab only |
+| `PUZZY_PPROF` | `off` | pprof on 127.0.0.1:6060 during experiments |
 
-### 8.3 Run
+### 10.3 Phases 1–2 — single node
 
 ```bash
-# bare docker
 docker run -d --name puzzy -p 127.0.0.1:8080:8080 \
   -v puzzy-data:/data --read-only --security-opt no-new-privileges \
-  --restart unless-stopped ghcr.io/<you>/puzzy:latest
+  --restart unless-stopped ghcr.io/gray509/puzzy:latest
 ```
 
-`docker-compose.yml` (app + Caddy with automatic TLS):
+Phase 2 adds the lab's first topology in `deploy/compose/`:
+`app` + `prometheus` + `grafana` (app still single replica, SQLite). This is
+where dashboards get built and the first load profile runs — against one
+node, on purpose.
+
+### 10.4 Phase 3 — scale-out compose topology
+
+`deploy/compose/scaleout.yml`:
+
+```
+traefik ──► app (×N via `docker compose up --scale app=3`)
+        └─► postgres, prometheus, grafana
+```
+
+Traefik labels on the app service (the two lines that matter):
 
 ```yaml
-services:
-  puzzy:
-    image: ghcr.io/<you>/puzzy:latest
-    volumes: [ "puzzy-data:/data" ]
-    read_only: true
-    security_opt: [ "no-new-privileges" ]
-    restart: unless-stopped
-    networks: [ internal ]
-  caddy:
-    image: caddy:2-alpine
-    ports: [ "80:80", "443:443" ]
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-    restart: unless-stopped
-    networks: [ internal ]
-volumes: { puzzy-data: {}, caddy-data: {} }
-networks: { internal: {} }
+labels:
+  - traefik.http.routers.app.rule=PathPrefix(`/`)
+  # HTTP: plain round-robin
+  - traefik.http.services.app.loadbalancer.sticky.cookie=false
+  - traefik.http.routers.ws.rule=PathPrefix(`/ws`)
+  # WS: pin the connection to one replica for its lifetime
+  - traefik.http.services.ws.loadbalancer.sticky.cookie=true
 ```
 
-`Caddyfile`: `puzzle.example.com { reverse_proxy puzzy:8080 }`
+Why sticky for `/ws`: the hub is in-process. With round-robin, the two
+players of one match can land on different replicas and moves stop
+routing. The cookie pins each WS connection to the replica that owns its
+hub. HTTP endpoints stay unpinned — any replica can serve them because
+sessions and state are in the DB (seams 1, 2, 4). The deliberate failure
+and its observation are experiment 4 (§11.3).
 
-### 8.4 Operational care
+### 10.5 Phase 4 — k3s + autoscaling
 
-- **Backups:** SQLite in WAL mode — back up with
-  `sqlite3 /data/puzzy.db ".backup /data/backup.db"` on a cron (hot-copying
-  the file alone can miss WAL contents). Optional: Litestream for continuous
-  replication to S3/another box; the binary needs no changes for either.
-- **Upgrades:** pull image, restart; migrations run on boot inside a
-  transaction; a 1-minute downtime for a friends-and-family server is fine.
-- **Health:** `GET /api/health` returns `{ok, uptime, db_ok, users, games}` —
-  wire to uptime-kuma or similar.
-- **Logging:** structured JSON to stdout (docker logs); request logs at
-  `info`, WS frames at `debug` only.
-- **Resource budget (acceptance):** image ≤ 25 MB; idle RSS ≤ 64 MB; 50
-  concurrent solo players + 10 live matches ≤ 128 MB RSS, p99 REST < 50 ms
-  on a 1-vCPU VPS.
-- **Observability of fairness:** rejected validations logged with reason
-  codes (not user-facing) so the operator can spot a broken client build vs.
-  a cheater.
+- **Cluster:** single-node k3s (bundled: metrics-server, Traefik ingress,
+  local-path storage). Prometheus + Grafana via the lightweight manifest
+  path in `deploy/k3s/` (single Prometheus + Grafana deployment; the full
+  `kube-prometheus-stack` helm chart is documented as the heavier standard
+  alternative).
+- **Workloads:** `Deployment` (app, 2–10 replicas) + `Service` + `Ingress`
+  with Traefik sticky annotation on the `/ws` path; Postgres `Deployment`
+  with a PVC.
+- **HPA baseline (CPU):**
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+spec:
+  scaleTargetRef: { name: puzzy, kind: Deployment }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }
+```
+
+- **HPA on a custom metric (the interesting experiment):** deploy
+  `prometheus-adapter` with a rule mapping `ws_connections_active` into
+  `custom.metrics.k8s.io`, then scale on it — connection pressure, not CPU:
+
+```yaml
+metrics:
+  - type: Pods
+    pods:
+      metric: { name: ws_connections_active }
+      target: { type: AverageValue, averageValue: "200" }
+```
+
+- **Lab sizing:** k3s + Prometheus + Grafana + Postgres + N app pods fits a
+  2-vCPU / 4 GB VPS for the experiments in §11.3.
+
+### 10.6 Operational care
+
+- **Backups (SQLite):** `sqlite3 /data/puzzy.db ".backup …"` on cron — a hot
+  file copy can miss WAL contents. **(Postgres):** `pg_dump` on cron.
+- **Upgrades:** pull, restart; migrations run on boot in a transaction.
+- **Health:** `/api/health` for the LB and uptime monitors.
+- **Fairness observability:** rejected validations logged with reason codes
+  so a broken client build is distinguishable from a cheater.
 
 ---
 
-## 9. Testing strategy
+## 11. Load lab
 
-| Layer | Tooling | What is covered |
+The lab exists to answer, with measurements: *what breaks first, when, and
+what does the fix actually buy?*
+
+### 11.1 Tools
+
+- **k6** (`tools/load/`) — scripted scenarios, three profiles:
+  - `browse.js` — catalog, home, leaderboards (the common idle crowd);
+  - `play.js` — login, full wordle daily with think-time between guesses;
+  - `match.js` — paired virtual users playing a WS chess game (k6 speaks WS).
+  Each profile ramps in stages and fails on thresholds
+  (e.g. `http_req_duration: p(95)<300ms`, `http_req_failed<1%`).
+- **vegeta** — one-liner endpoint saturation when you want a fixed rate,
+  no scripting:
+  `echo "GET http://puzzy:8080/api/games" | vegeta attack -rate=500/s -duration=30s | vegeta report`
+- **bot farm** — see below; used when the traffic needs to be *real*.
+
+### 11.2 Bot farm (`cmd/botfarm`)
+
+A Go binary (same module, its own Docker target) that behaves like a player:
+
+- Registers `bot_<random>` accounts, logs in (both exercised deliberately —
+  registration and argon2 are real costs).
+- **Modes:** `--mode=wordle` (plays dailies through the real API),
+  `--mode=chess` (pairs with other bots over WS, plays real games),
+  `--mode=mixed`.
+- **Pacing:** `--bots N`, `--think-time 2s` (sleep between moves — without
+  it you're DoS-testing, not load-testing), `--duration 30m`,
+  `--url http://traefik`.
+- **Report:** games played, moves sent, error counts by type, latency
+  histogram — printed at exit, so a run is a self-contained measurement.
+
+It doubles as the project's worker pattern: N containers, each an
+independent long-running actor doing units of work against shared
+infrastructure — the shape of a queue consumer without needing a queue.
+
+### 11.3 Experiment runbook
+
+Each experiment: **setup → what to watch → the lesson**. Run against the
+seeded lab instance (`make seed-lab` creates fresh DB + bot accounts).
+
+| # | Experiment | Watch | Lesson |
+|---|---|---|---|
+| 1 | **Single-node knee.** Ramp `browse.js` until p95 degrades. | RED board; CPU vs `db_query_duration_seconds`; pprof during the run | Capacity is a curve, not a number; find the *first* bottleneck (it's usually not what you guessed) |
+| 2 | **Premature scale on SQLite.** `docker compose up --scale app=3` still on the shared SQLite volume. Ramp again. | `db_errors_total{code="SQLITE_BUSY"}` climbing; latency worse than 1 node | File-local state doesn't scale out — locks are per-file. This is *why* phase 3 exists, observed firsthand |
+| 3 | **Postgres migration.** Flip `PUZZY_DB_DRIVER=postgres`, rerun profile 1 at the same ramp. | Same boards, before/after comparison | What a shared DB server buys; the migration mechanics themselves (DDL dialect, driver swap in one package) |
+| 4 | **Stickiness on/off.** Bot farm `--mode=chess` with the `/ws` sticky cookie disabled, then enabled. | Match errors, reconnect storms, `ws_connections_active` per replica | Why connection affinity exists; how per-move DB persistence keeps match data intact even while routing breaks |
+| 5 | **Roll a node mid-match.** `docker stop` one app replica while bots play. | Matches resume on reconnect; `match.state_json` recovery; zero lost games | Stateless app + DB authority = crash tolerance; the payoff of seam 4 |
+| 6 | **Login storm (CPU).** vegeta/k6 heavy on `/api/auth/login`. | CPU saturation at *low* RPS (argon2 is memory-hard); HPA reaction time | Per-request cost is wildly non-uniform; why rate limits exist; why auth deserves its own budget |
+| 7 | **Scale on the right signal.** HPA on CPU (60%), then on `ws_connections_active` (avg 200/pod); drive with bot farm `--mode=chess`. | Autoscaler decisions vs the actual pressure | Choose the metric that matches the bottleneck — CPU is a proxy, connections are the load |
+
+---
+
+## 12. Testing strategy
+
+| Layer | Tooling | Covers |
 |---|---|---|
-| Game rules (Go) | `go test` table-driven | every rule branch: wordle pattern edges (duplicate letters), solitaire move legality, word search adjacency, (phase 2) chess/checkers perft counts |
-| Replay validation | `go test` | generated move logs: legal win accepted; mutated illegal move, impossible win, sub-floor duration, oversized log all rejected |
-| HTTP handlers | `httptest` | auth flows, idempotent submissions, rate limits, challenge-scoping (practice ≠ daily) |
-| Store | `go test` on temp DBs | migrations apply cleanly from scratch **and** from prior versions |
-| Frontend units | Vitest | seeded PRNG determinism, move-log recorder, reducers |
-| E2E | Playwright (smoke) | register → play a full wordle daily → see stats; chess match between two contexts (phase 2) |
-| Load | `vegeta` / `k6` script in `tools/` | the 8.4 budget, run before each release |
+| Game rules | `go test`, table-driven | wordle pattern edge cases (duplicate letters!), word-search adjacency, sudoku constraints, chess/checkers perft counts |
+| Replay validation | `go test` | legal wins accepted; illegal move / impossible win / sub-floor duration / oversized log rejected |
+| HTTP handlers | `httptest` | auth flows, idempotent submissions, rate limits, challenge scoping (practice ≠ daily) |
+| Store | `go test` on temp DBs | migrations apply from scratch **and** from prior versions; both dialects once phase 3 lands |
+| WS hub | `go test` with fake connections | move serialization, illegal-move rejection, reconnect resume from `state_json` |
+| Frontend | Vitest | seeded PRNG determinism, move-log recorder, reducers |
+| E2E | Playwright | register → play a wordle daily → stats; two-browser chess game |
+| Load smoke | k6 `browse.js` + a 2-bot chess run | in CI nightly against a compose-spun lab; catches perf regressions cheaply |
+| Chaos | experiment 5, scripted | node kill mid-match, assert zero lost games |
 
 CI (GitHub Actions): `gofmt` + `go vet` + `staticcheck`, `go test -race ./...`,
-web `eslint` + `vitest`, Docker build, image-size check ≤ 25 MB (fail the
-build if exceeded).
+web `eslint` + `vitest`, Docker build, image-size gate ≤ 25 MB (fail build if
+exceeded — the gate is what keeps "lightweight" true).
 
 ---
 
-## 10. Roadmap
+## 13. Roadmap
 
-**Phase 0 — Skeleton (1–2 weeks of evenings)**
-Repo layout, config, store + migrations, auth (register/login/logout/me),
-embedded SPA shell with routing and login screens, Dockerfile + compose,
-CI green end-to-end, `/api/health`.
+**Phase 1 — working platform (one node)**
+- **1a Skeleton + wordle:** foundation (config, store, migrations), auth,
+  API core (middleware, error envelope, `/api/health`, **`/metrics` from the
+  first commit**), registry + wordle engine (vendored public word lists,
+  date-derived daily, server-side guess evaluation), SPA shell (login,
+  home), wordle UI (board, keyboard, stats, daily resume).
+- **1b Solo puzzles:** word search + sudoku (seeded generation, replay
+  validation), stats/leaderboard screens.
+- **1c Multiplayer:** WS hub, lobby, chess + checkers rules engines,
+  per-move persistence, reconnect, invite links.
+- Exit criteria: five games playable, CI green, image ≤ 25 MB, `/metrics`
+  populated for every route and DB query.
 
-**Phase 1 — Solo MVP (2–3 weeks)**
-Game registry + `SoloGame` interface; wordle daily (server-side guess
-endpoint, word bank, stats, streaks, daily leaderboard); solitaire with
-seeded deals + replay validation; word search with seeded grids; stats
-screens; load-test budget verified.
+**Phase 2 — lab topology (still one app node)**
+Dockerfile targets; compose with app + Prometheus + Grafana; dashboards
+(RED/Games/Infra); k6 profiles; experiment 1 (find the single-node knee).
 
-**Phase 2 — Multiplayer turn-based (3–4 weeks)**
-`coder/websocket` hub, lobby, match lifecycle + persistence, chess and
-checkers with Go rules engines, invite links (`/#/join/<matchId>`), reconnect
-via state snapshots, match history.
+**Phase 3 — scale-out**
+Postgres dialect + driver swap behind `internal/store`; `scaleout.yml` with
+Traefik (sticky `/ws`); bot farm; experiments 2–5.
 
-**Phase 3 — Polish & depth**
-ELO ratings + matchmaking queue, friends list, spectators, turn clocks,
-sudoku/2048/minesweeper, PWA install/offline shell, admin endpoints
-(kick match, close registration), optional Litestream doc.
+**Phase 4 — autoscaling on k3s**
+k3s install + manifests; HPA on CPU; prometheus-adapter + HPA on
+`ws_connections_active`; experiments 6–7; capacity write-up (numbers,
+graphs, conclusions — the artifact that proves the lab worked).
 
-**Future ideas (explicitly out of current scope)**
-Community game plugins behind a manifest + sandbox; team word games; per-
-instance custom word lists via admin UI; tournament brackets.
+**Future (explicitly out of scope now):** ELO matchmaking, friends,
+spectators (the requirement that would justify a Redis backplane), community
+game plugins, solitaire/2048/minesweeper, PWA offline shell.
 
 ---
 
@@ -621,18 +826,28 @@ instance custom word lists via admin UI; tournament brackets.
 | `bad_request` | 400 | malformed body/params |
 | `unauthorized` | 401 | no/invalid session |
 | `forbidden` | 403 | not your resource |
-| `not_found` | 404 | unknown game/slug/resource |
+| `not_found` | 404 | unknown game/resource |
 | `conflict` | 409 | duplicate submission, username taken |
 | `rate_limited` | 429 | bucket exhausted (includes `retryAfter`) |
 | `invalid_result` | 422 | submission failed validation (fairness) |
 
 ## Appendix B — Glossary
 
-- **Challenge** — a server-issued instance of a game: identity + seed/secret
-  reference + expiry. Daily challenges are date-derived; practice challenges
-  are random.
-- **Replay validation** — re-simulating a submitted move log from the seed to
-  prove the result.
-- **Hub** — phase 2 component owning live match goroutines and fan-out of
-  authoritative state.
-- **Registry** — in-process catalog of games wired at init time.
+- **Seam** — a cheap present-day constraint whose payoff arrives at
+  scale-out (§3).
+- **RED metrics** — Rate, Errors, Duration: the minimum health signals for
+  any HTTP service.
+- **Knee** — the load level where latency starts growing faster than
+  throughput; practical capacity is just below it.
+- **Sticky session** — LB pins one client's connection to one replica; used
+  here only for `/ws`.
+- **Backplane** — shared pub/sub (e.g. Redis) letting nodes route messages
+  to each other's connections; deliberately deferred.
+- **Bot farm** — containerized synthetic players generating realistic
+  traffic (§11.2).
+- **HPA** — Kubernetes Horizontal Pod Autoscaler; scales replicas from a
+  metric signal.
+- **Challenge** — a server-issued game instance: identity + seed/secret
+  reference + expiry.
+- **Replay validation** — re-simulating a submitted move log from the seed
+  to prove the result.

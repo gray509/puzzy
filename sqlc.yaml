@@ -1,0 +1,11 @@
+version: "2"
+sql:
+  - engine: "sqlite"
+    # Single source of truth: sqlc reads goose's migrations dir and ignores
+    # the -- +goose annotations (Up/Down markers are just SQL comments).
+    schema: "internal/sql/sqlite/migrations"
+    queries: "internal/sql/sqlite/queries"
+    gen:
+      go:
+        out: "internal/sql/sqlite/gen"
+        package: "db"
