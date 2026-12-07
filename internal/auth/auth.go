@@ -24,7 +24,7 @@ func CheckPasswordHash(password, hash string) (bool, error) {
 }
 func MakeJWT(userID uuid.UUID, tokenSecret string, expiresIn time.Duration) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Issuer:    "survy",
+		Issuer:    "puzzy",
 		Subject:   userID.String(),
 		ExpiresAt: jwt.NewNumericDate(time.Now().UTC().Add(expiresIn)),
 		IssuedAt:  jwt.NewNumericDate(time.Now().UTC()),
@@ -79,17 +79,21 @@ func GetBearerToken(headers http.Header) (string, error) {
 
 }
 
-func MakeRefreshToken() (string, string, *time.Time, *time.Time, error) {
-	token := make([]byte, 32)
-	rand.Read(token)
-	hexToken := hex.EncodeToString(token)
-	hash, err := DeterHash(hexToken)
-	if err != nil {
-		return "", "", nil, nil, err
+// MakeRefreshToken returns a fresh random refresh token together with its
+// sha256 hash. Only the hash is persisted (sessions.token_hash); the raw
+// token exists solely in the user's cookie. TTL is the caller's decision —
+// it is needed both for the DB row and the cookie MaxAge.
+func MakeRefreshToken() (token, tokenHash string, err error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", err
 	}
-	create_at := time.Now()
-	expires_at := create_at.Add(time.Hour * 24 * 2)
-	return hexToken, hash, &create_at, &expires_at, nil
+	token = hex.EncodeToString(b)
+	tokenHash, err = DeterHash(token)
+	if err != nil {
+		return "", "", err
+	}
+	return token, tokenHash, nil
 }
 
 func DeterHash(s string) (string, error) {

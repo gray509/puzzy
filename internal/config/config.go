@@ -6,8 +6,9 @@ import (
 )
 
 type Config struct {
-	Port   string // env PUZZY_PORT (bare port number, e.g. "8081")
-	DBPath string // env PUZZY_DB_PATH
+	Port      string // env PUZZY_PORT (bare port number, e.g. "8081")
+	DBPath    string // env PUZZY_DB_PATH (may carry modernc DSN params, e.g. ?_pragma=foreign_keys(1))
+	JWTSecret string // env PUZZY_JWT_SECRET (required — main fails fast if empty)
 }
 
 func getenv(key, def string) string {
@@ -19,8 +20,9 @@ func getenv(key, def string) string {
 
 func Load() Config {
 	return Config{
-		Port:   addr(getenv("PUZZY_PORT", "8082")),
-		DBPath: getenv("PUZZY_DB_PATH", "./puzzy.db"),
+		Port:      addr(getenv("PUZZY_PORT", "8082")),
+		DBPath:    getenv("PUZZY_DB_PATH", "./puzzy.db?_pragma=foreign_keys(1)"),
+		JWTSecret: getenv("PUZZY_JWT_SECRET", ""),
 	}
 }
 
