@@ -394,13 +394,6 @@ CREATE TABLE game_results (
 CREATE INDEX idx_results_board ON game_results(game_slug, challenge_id, score);
 CREATE INDEX idx_results_user ON game_results(user_id, game_slug, created_at);
 
-CREATE TABLE word_bank (
-    word       TEXT PRIMARY KEY,
-    length     INTEGER NOT NULL,
-    difficulty INTEGER NOT NULL DEFAULT 1
-);
-CREATE INDEX idx_bank_length ON word_bank(length, difficulty);
-
 -- multiplayer (milestone 1c; tables ship in 001 so phase 3 needs no reshape) --
 
 CREATE TABLE matches (

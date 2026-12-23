@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"time"
 
-	sqlitegen "github.com/gray509/puzzy/internal/sql/sqlite/gen"
 	"github.com/gray509/puzzy/internal/httpx"
+	sqlitegen "github.com/gray509/puzzy/internal/sql/sqlite/gen"
 )
 
 type API struct {
@@ -14,6 +14,8 @@ type API struct {
 	q         *sqlitegen.Queries
 	jwtSecret string
 	startedAt time.Time
+	now       func() time.Time // injectable clock; wordle tests freeze it
+	rl        *limiter         // per-user guess rate limiting
 }
 
 func New(db *sql.DB, jwtSecret string) *API {
@@ -22,6 +24,8 @@ func New(db *sql.DB, jwtSecret string) *API {
 		q:         sqlitegen.New(db),
 		jwtSecret: jwtSecret,
 		startedAt: time.Now(),
+		now:       func() time.Time { return time.Now() },
+		rl:        newLimiter(),
 	}
 }
 

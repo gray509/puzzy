@@ -18,6 +18,7 @@ type GameResult struct {
 	DurationMs  int64
 	Detail      sql.NullString
 	CreatedAt   string
+	Mode        string
 }
 
 type Session struct {
@@ -33,10 +34,4 @@ type User struct {
 	PasswordHash string
 	IsAdmin      int64
 	CreatedAt    string
-}
-
-type WordBank struct {
-	Word       string
-	Length     int64
-	Difficulty int64
 }
